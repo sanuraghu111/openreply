@@ -344,7 +344,11 @@ async function recordSweep(
         workspaceId,
         source: "SYSTEM",
         level: stat.errors.length > 0 ? "WARNING" : "INFO",
-        message: `Button tap sweep @${stat.account}: ${stat.enqueued} taps queued from ${stat.threadsRead} conversations (${stat.candidates} people awaiting a tap)`,
+        message:
+          `Button tap sweep @${stat.account}: ${stat.enqueued} taps queued from ${stat.threadsRead} conversations (${stat.candidates} people awaiting a tap)` +
+          (stat.errors.length > 0
+            ? `. Errors: ${stat.errors.join(" | ").slice(0, 300)}`
+            : ""),
         payload: { ...stat },
       },
     })
