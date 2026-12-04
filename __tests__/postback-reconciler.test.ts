@@ -6,7 +6,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockPrisma, queueAdd, redisSet, readConversations, readMessages } =
+const { mockPrisma, queueAdd, redisSet, lookupUser, readMessages } =
   vi.hoisted(() => ({
     mockPrisma: {
       automation: { findMany: vi.fn() },
@@ -15,7 +15,7 @@ const { mockPrisma, queueAdd, redisSet, readConversations, readMessages } =
     },
     queueAdd: vi.fn(),
     redisSet: vi.fn(),
-    readConversations: vi.fn(),
+    lookupUser: vi.fn(),
     readMessages: vi.fn(),
   }));
 
@@ -32,12 +32,16 @@ vi.mock("@/lib/instagram/provider", async (importOriginal) => ({
     instagramId: "OWNER",
     unifiedLogin: true,
   }),
-  getConversations: readConversations,
   getConversationMessages: readMessages,
+}));
+vi.mock("@/lib/meta/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/meta/client")>()),
+  getConversationsWithUser: lookupUser,
 }));
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
 import {
+  checkIntervalSeconds,
   payloadForTap,
   reconcilePostbacks,
   type GateCampaign,
@@ -50,6 +54,19 @@ const gated: GateCampaign = {
   openingDmButtonLabel: "FOLLOWING ME?",
   followPromptButtonLabel: null,
 };
+
+describe("checkIntervalSeconds", () => {
+  it("checks DMs from the last 10 minutes on every sweep", () => {
+    expect(checkIntervalSeconds(0)).toBe(0);
+    expect(checkIntervalSeconds(9 * 60_000)).toBe(0);
+  });
+
+  it("backs off to 2 minutes, then 10, as the DM gets older", () => {
+    expect(checkIntervalSeconds(10 * 60_000)).toBe(120);
+    expect(checkIntervalSeconds(119 * 60_000)).toBe(120);
+    expect(checkIntervalSeconds(2 * 60 * 60_000)).toBe(600);
+  });
+});
 
 describe("payloadForTap", () => {
   it("maps the opening DM button to the follow check, marked as opening", () => {
@@ -113,19 +130,15 @@ describe("reconcilePostbacks", () => {
     vi.setSystemTime(NOW);
     queueAdd.mockReset().mockResolvedValue({});
     redisSet.mockReset().mockResolvedValue("OK");
-    readConversations.mockReset();
+    lookupUser.mockReset();
     readMessages.mockReset();
     mockPrisma.operationalEvent.create.mockReset().mockResolvedValue({});
     mockPrisma.automation.findMany.mockReset().mockResolvedValue([campaignRow()]);
     mockPrisma.dmLog.findMany.mockReset().mockResolvedValue([
       { automationId: "camp1", commenterId: "USER", createdAt: SENT_AT },
     ]);
-    readConversations.mockResolvedValue([
-      {
-        id: "conv1",
-        updated_time: "2026-12-05T01:13:00Z",
-        participants: { data: [{ id: "USER" }, { id: "OWNER" }] },
-      },
+    lookupUser.mockResolvedValue([
+      { id: "conv1", updated_time: "2026-12-05T01:13:00Z" },
     ]);
   });
 
@@ -169,7 +182,9 @@ describe("reconcilePostbacks", () => {
   });
 
   it("does not queue a tap a previous sweep already queued", async () => {
-    redisSet.mockResolvedValue(null);
+    redisSet.mockImplementation(async (key: string) =>
+      key.startsWith("postback-poll:seen:") ? null : "OK"
+    );
     readMessages.mockResolvedValue([
       { id: "m_tap", created_time: "2026-12-05T01:07:30Z", message: "FOLLOWING ME?", from: { id: "USER" } },
     ]);
@@ -191,19 +206,43 @@ describe("reconcilePostbacks", () => {
     expect(queueAdd).not.toHaveBeenCalled();
   });
 
-  it("does not open conversations with people who were not sent a DM", async () => {
-    readConversations.mockResolvedValue([
-      { id: "other", updated_time: "2026-12-05T01:15:00Z", participants: { data: [{ id: "STRANGER" }, { id: "OWNER" }] } },
-    ]);
+  it("only looks up people who were sent a gated DM", async () => {
+    readMessages.mockResolvedValue([]);
 
     await reconcilePostbacks();
 
-    expect(readMessages).not.toHaveBeenCalled();
+    expect(lookupUser).toHaveBeenCalledTimes(1);
+    expect(lookupUser).toHaveBeenCalledWith(expect.anything(), "OWNER", "USER");
+  });
+
+  it("checks a recent DM every sweep, without a back-off marker", async () => {
+    vi.setSystemTime(Date.parse("2026-12-05T01:12:00Z"));
+    readMessages.mockResolvedValue([]);
+
+    await reconcilePostbacks();
+
+    expect(lookupUser).toHaveBeenCalledTimes(1);
+    expect(redisSet).not.toHaveBeenCalledWith(
+      expect.stringMatching(/^postback-poll:checked:/), "1", "EX", expect.any(Number), "NX"
+    );
+  });
+
+  it("backs off an older DM that was checked recently", async () => {
+    redisSet.mockImplementation(async (key: string) =>
+      key.startsWith("postback-poll:checked:") ? null : "OK"
+    );
+
+    await reconcilePostbacks();
+
+    expect(redisSet).toHaveBeenCalledWith(
+      "postback-poll:checked:OWNER:USER", "1", "EX", 120, "NX"
+    );
+    expect(lookupUser).not.toHaveBeenCalled();
   });
 
   it("skips conversations that have not changed since the DM", async () => {
-    readConversations.mockResolvedValue([
-      { id: "conv1", updated_time: "2026-12-05T00:30:00Z", participants: { data: [{ id: "USER" }, { id: "OWNER" }] } },
+    lookupUser.mockResolvedValue([
+      { id: "conv1", updated_time: "2026-12-05T00:30:00Z" },
     ]);
 
     await reconcilePostbacks();
@@ -216,7 +255,7 @@ describe("reconcilePostbacks", () => {
 
     await reconcilePostbacks();
 
-    expect(readConversations).not.toHaveBeenCalled();
+    expect(lookupUser).not.toHaveBeenCalled();
     expect(queueAdd).not.toHaveBeenCalled();
   });
 
@@ -234,8 +273,8 @@ describe("reconcilePostbacks", () => {
     );
   });
 
-  it("records a failed conversation list without throwing", async () => {
-    readConversations.mockRejectedValue(new Error("Graph timeout"));
+  it("records a failed lookup without throwing", async () => {
+    lookupUser.mockRejectedValue(new Error("Graph timeout"));
 
     await expect(reconcilePostbacks()).resolves.toBeUndefined();
 

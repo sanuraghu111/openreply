@@ -40,10 +40,10 @@ import {
 import {
   createInstagramContext,
   getConversationMessages,
-  getConversations,
   MetaApiError,
   type InstagramContext,
 } from "@/lib/instagram/provider";
+import { getConversationsWithUser } from "@/lib/meta/client";
 
 export const DEFAULT_FOLLOW_PROMPT_BUTTON_LABEL = "i'm following";
 
@@ -51,10 +51,22 @@ export const DEFAULT_FOLLOW_PROMPT_BUTTON_LABEL = "i'm following";
 const WINDOW_MS = 24 * 60 * 60 * 1000;
 // Allowance for clock skew between our DmLog timestamps and Meta's.
 const SKEW_MS = 2 * 60 * 1000;
-// Upper bound on conversations opened per account per sweep.
+// Upper bound on people looked up per account per sweep.
 const MAX_THREADS_PER_SWEEP = Number(
-  process.env.POSTBACK_POLL_MAX_THREADS ?? 25
+  process.env.POSTBACK_POLL_MAX_THREADS ?? 40
 );
+
+/**
+ * How long to leave someone before looking at their conversation again, by
+ * how long ago they got their DM. Most taps come within minutes, so recent
+ * DMs are checked every sweep; older ones back off, which keeps a busy day of
+ * commenters inside Meta's rate limits. 0 means every sweep.
+ */
+export function checkIntervalSeconds(sinceDmMs: number): number {
+  if (sinceDmMs < 10 * 60 * 1000) return 0;
+  if (sinceDmMs < 2 * 60 * 60 * 1000) return 120;
+  return 600;
+}
 // How long a seen-tap marker is kept: longer than the messaging window.
 const SEEN_TTL_SECONDS = 48 * 60 * 60;
 
@@ -246,34 +258,54 @@ async function sweepAccount({
     stat.errors.push("Failed to decrypt access token");
     return stat;
   }
-
-  const conversations = await getConversations({
-    context,
-    igUserId: account.instagramId,
-  });
-
-  // Conversations with a candidate that changed after that candidate's DM.
-  const threads: { conversationId: string; userId: string }[] = [];
-  for (const conversation of conversations) {
-    if (conversation.detailsUnavailable) continue;
-    const userId = (conversation.participants?.data ?? [])
-      .map((p) => p.id)
-      .find((id) => id !== account.instagramId && candidates.has(id));
-    if (!userId) continue;
-    const earliest = Math.min(
-      ...candidates.get(userId)!.map((c) => c.sinceMs)
-    );
-    const updated = conversation.updated_time
-      ? Date.parse(conversation.updated_time)
-      : NaN;
-    if (Number.isFinite(updated) && updated < earliest) continue;
-    threads.push({ conversationId: conversation.id, userId });
-  }
+  if (context.provider !== "META") return stat;
 
   const queue = getDMQueue();
   const redis = getRedisConnection();
+  const now = Date.now();
 
-  for (const thread of threads.slice(0, MAX_THREADS_PER_SWEEP)) {
+  // Who to look at this sweep: people DM'd recently every time, older ones
+  // less often (see checkIntervalSeconds), newest first, capped.
+  const due: { userId: string; latestDmMs: number; earliestMs: number }[] = [];
+  for (const [userId, list] of candidates) {
+    const latestDmMs = Math.max(...list.map((c) => c.sinceMs)) + SKEW_MS;
+    const earliestMs = Math.min(...list.map((c) => c.sinceMs));
+    due.push({ userId, latestDmMs, earliestMs });
+  }
+  due.sort((a, b) => b.latestDmMs - a.latestDmMs);
+
+  const threads: { conversationId: string; userId: string }[] = [];
+  for (const person of due) {
+    if (threads.length >= MAX_THREADS_PER_SWEEP) break;
+    const interval = checkIntervalSeconds(now - person.latestDmMs);
+    if (interval > 0) {
+      const checkKey = `postback-poll:checked:${account.instagramId}:${person.userId}`;
+      const free = await redis.set(checkKey, "1", "EX", interval, "NX");
+      if (free !== "OK") continue;
+    }
+
+    let conversations;
+    try {
+      conversations = await getConversationsWithUser(
+        context,
+        account.instagramId,
+        person.userId
+      );
+    } catch (error) {
+      stat.errors.push(`Lookup ${person.userId}: ${errMessage(error)}`);
+      continue;
+    }
+    for (const conversation of conversations) {
+      const updated = conversation.updated_time
+        ? Date.parse(conversation.updated_time)
+        : NaN;
+      // Nothing new since the DM: no tap to find.
+      if (Number.isFinite(updated) && updated < person.earliestMs) continue;
+      threads.push({ conversationId: conversation.id, userId: person.userId });
+    }
+  }
+
+  for (const thread of threads) {
     let messages;
     try {
       messages = await getConversationMessages({

@@ -686,6 +686,30 @@ export async function getConversations(
 }
 
 /**
+ * The conversation(s) between the account and one Instagram user, found with
+ * the Conversations API's `user_id` filter. One small request, unlike listing
+ * the 50 most recent conversations, which can take longer than the timeout on
+ * a busy inbox. Empty when the two have never messaged.
+ */
+export async function getConversationsWithUser(
+  auth: MetaAuth,
+  igUserId: string,
+  userId: string
+): Promise<InstagramConversation[]> {
+  const url = new URL(`${instagramGraphBase(auth)}/${igUserId}/conversations`);
+  url.searchParams.set("platform", "instagram");
+  url.searchParams.set("user_id", userId);
+  url.searchParams.set("fields", "id,updated_time");
+  const data = await handleResponse<{ data?: InstagramConversation[] }>(
+    await fetch(url.toString(), {
+      headers: { Authorization: `Bearer ${tokenOf(auth)}` },
+      signal: AbortSignal.timeout(10_000),
+    })
+  );
+  return data.data ?? [];
+}
+
+/**
  * The messages in a conversation, with content. Meta only returns full details
  * for the 20 most recent messages, newest first.
  */
